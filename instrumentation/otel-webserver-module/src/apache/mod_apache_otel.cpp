@@ -261,6 +261,24 @@ static const command_rec otel_cmds[] =
             OR_ALL,
             "Capture decoded query parameters"),
     AP_INIT_TAKE1(
+            "apacheModuleCaptureRequestBody",
+            (CMD_HAND_TYPE)ApacheConfigHandlers::otel_set_captureRequestBody,
+            NULL,
+            OR_ALL,
+            "Capture eligible request bodies of traced routes (ON or OFF)"),
+    AP_INIT_TAKE1(
+            "apacheModuleCaptureResponseBody",
+            (CMD_HAND_TYPE)ApacheConfigHandlers::otel_set_captureResponseBody,
+            NULL,
+            OR_ALL,
+            "Capture eligible response bodies of traced routes (ON or OFF)"),
+    AP_INIT_RAW_ARGS(
+            "apacheModuleCaptureBodyContentTypes",
+            (CMD_HAND_TYPE)ApacheConfigHandlers::otel_set_captureBodyContentTypes,
+            NULL,
+            OR_ALL,
+            "Comma-separated content types eligible for request and response body capture"),
+    AP_INIT_TAKE1(
             "apacheModuleTraceRoutes",
             (CMD_HAND_TYPE)ApacheConfigHandlers::otel_set_traceRoutes,
             NULL,

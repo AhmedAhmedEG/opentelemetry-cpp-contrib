@@ -22,6 +22,7 @@
 #include <unordered_map>
 #include "HookContainer.h"
 #include "ExcludedModules.h"
+#include <util_filter.h>
 
 class ApacheHooks
 {
@@ -70,6 +71,9 @@ private:
     static void otel_payload_decorator(request_rec* r, std::unordered_map<std::string, std::string> propagationHeaders);
     static bool otel_requestHasErrors(request_rec* r);
     static apr_status_t otel_output_filter(ap_filter_t* f, apr_bucket_brigade* pbb);
+    static apr_status_t otel_request_body_filter(ap_filter_t* f, apr_bucket_brigade* bb,
+        ap_input_mode_t mode, apr_read_type_e block, apr_off_t readbytes);
+    static apr_status_t otel_response_body_filter(ap_filter_t* f, apr_bucket_brigade* bb);
 
     // These hooks are for stopping interaction after a module callback in hook stages
     static int otel_hook_interaction_end(request_rec *r);

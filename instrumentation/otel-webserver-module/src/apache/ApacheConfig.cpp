@@ -505,6 +505,36 @@ const char* ApacheConfigHandlers::otel_set_captureQueryParameters(
         cfg->captureQueryParameters_initialized, "otel_set_captureQueryParameters");
 }
 
+const char* ApacheConfigHandlers::otel_set_captureRequestBody(
+    cmd_parms *cmd, void *conf, const char *arg)
+{
+    if (strcasecmp(arg, "on") && strcasecmp(arg, "off"))
+        return "ApacheModuleCaptureRequestBody must be ON or OFF";
+    otel_cfg* cfg = (otel_cfg*) conf;
+    return helperInt(cmd, cfg, arg, cfg->captureRequestBody,
+        cfg->captureRequestBody_initialized, "otel_set_captureRequestBody");
+}
+
+const char* ApacheConfigHandlers::otel_set_captureResponseBody(
+    cmd_parms *cmd, void *conf, const char *arg)
+{
+    if (strcasecmp(arg, "on") && strcasecmp(arg, "off"))
+        return "ApacheModuleCaptureResponseBody must be ON or OFF";
+    otel_cfg* cfg = (otel_cfg*) conf;
+    return helperInt(cmd, cfg, arg, cfg->captureResponseBody,
+        cfg->captureResponseBody_initialized, "otel_set_captureResponseBody");
+}
+
+const char* ApacheConfigHandlers::otel_set_captureBodyContentTypes(
+    cmd_parms *cmd, void *conf, const char *arg)
+{
+    otel_cfg* cfg = (otel_cfg*) conf;
+    const char* list = ap_getword_conf(cmd->pool, &arg);
+    if (*arg) return "ApacheModuleCaptureBodyContentTypes takes one comma-separated list; quote spaces";
+    return helperChar(cmd, cfg, list, cfg->captureBodyContentTypes,
+        cfg->captureBodyContentTypes_initialized, "otel_set_captureBodyContentTypes");
+}
+
 const char* ApacheConfigHandlers::otel_set_traceRoutes(
     cmd_parms *cmd, void *conf, const char *arg)
 {
@@ -697,6 +727,13 @@ void otel_cfg::init()
     captureResponseHeaders_initialized = 0;
     captureQueryParameters = 1;
     captureQueryParameters_initialized = 0;
+    // Bodies can hold credentials and personal data: capture is opt-in.
+    captureRequestBody = 0;
+    captureRequestBody_initialized = 0;
+    captureResponseBody = 0;
+    captureResponseBody_initialized = 0;
+    captureBodyContentTypes = "application/json";
+    captureBodyContentTypes_initialized = 0;
     traceRoutes = "";
     traceRoutes_initialized = 0;
     separateRequestHeaders = "";
@@ -966,6 +1003,15 @@ void* ApacheConfigHandlers::otel_merge_dir_config(apr_pool_t* p, void* parent_co
     merged_config->captureQueryParameters = nconf->captureQueryParameters_initialized ?
         nconf->captureQueryParameters : pconf->captureQueryParameters;
     merged_config->captureQueryParameters_initialized = nconf->captureQueryParameters_initialized || pconf->captureQueryParameters_initialized;
+    merged_config->captureRequestBody = nconf->captureRequestBody_initialized ?
+        nconf->captureRequestBody : pconf->captureRequestBody;
+    merged_config->captureRequestBody_initialized = nconf->captureRequestBody_initialized || pconf->captureRequestBody_initialized;
+    merged_config->captureResponseBody = nconf->captureResponseBody_initialized ?
+        nconf->captureResponseBody : pconf->captureResponseBody;
+    merged_config->captureResponseBody_initialized = nconf->captureResponseBody_initialized || pconf->captureResponseBody_initialized;
+    merged_config->captureBodyContentTypes = nconf->captureBodyContentTypes_initialized ?
+        apr_pstrdup(p, nconf->captureBodyContentTypes) : apr_pstrdup(p, pconf->captureBodyContentTypes);
+    merged_config->captureBodyContentTypes_initialized = nconf->captureBodyContentTypes_initialized || pconf->captureBodyContentTypes_initialized;
     merged_config->traceRoutes = nconf->traceRoutes_initialized ?
         apr_pstrdup(p, nconf->traceRoutes) : apr_pstrdup(p, pconf->traceRoutes);
     merged_config->traceRoutes_initialized = nconf->traceRoutes_initialized || pconf->traceRoutes_initialized;
@@ -1074,6 +1120,12 @@ otel_cfg* ApacheConfigHandlers::getProcessConfig(const request_rec* r)
     process_cfg->captureResponseHeaders_initialized = our_config->captureResponseHeaders_initialized;
     process_cfg->captureQueryParameters = our_config->captureQueryParameters;
     process_cfg->captureQueryParameters_initialized = our_config->captureQueryParameters_initialized;
+    process_cfg->captureRequestBody = our_config->captureRequestBody;
+    process_cfg->captureRequestBody_initialized = our_config->captureRequestBody_initialized;
+    process_cfg->captureResponseBody = our_config->captureResponseBody;
+    process_cfg->captureResponseBody_initialized = our_config->captureResponseBody_initialized;
+    process_cfg->captureBodyContentTypes = apr_pstrdup(r->server->process->pool, our_config->captureBodyContentTypes);
+    process_cfg->captureBodyContentTypes_initialized = our_config->captureBodyContentTypes_initialized;
     process_cfg->traceRoutes = apr_pstrdup(r->server->process->pool, our_config->traceRoutes);
     process_cfg->traceRoutes_initialized = our_config->traceRoutes_initialized;
     process_cfg->separateRequestHeaders = apr_pstrdup(r->server->process->pool, our_config->separateRequestHeaders);

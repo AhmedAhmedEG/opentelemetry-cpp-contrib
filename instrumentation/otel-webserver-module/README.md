@@ -51,6 +51,16 @@ Monitoring individual modules is crucial to the instrumentation of Apache web se
 |*ApacheModuleOtelPropagatorExtract*              | ON              | ON adopts the incoming parent. OFF reuses a valid incoming trace ID as a root with no parent; absent/invalid context generates an ID. |
 |*ApacheModuleOtelPropagatorInject*               | ON              | OPTIONAL: Write current context to outgoing request headers. OFF preserves incoming headers; it does not strip them. |
 |*ApacheModuleTraceRoutes*                       | empty           | OPTIONAL: Comma-separated paths and all descendants. Trailing slashes accepted; omit or use `/` for all routes. |
+|*ApacheModuleCaptureRequestHeaders*             | ON              | OPTIONAL: Record request headers. |
+|*ApacheModuleCaptureResponseHeaders*            | ON              | OPTIONAL: Record response headers. |
+|*ApacheModuleCaptureQueryParameters*            | ON              | OPTIONAL: Record the query string in `url.query`. |
+|*ApacheModuleSeparateRequestHeaders*            | empty           | OPTIONAL: Comma-separated request headers that get their own attributes. |
+|*ApacheModuleSeparateResponseHeaders*           | empty           | OPTIONAL: Comma-separated response headers that get their own attributes. |
+|*ApacheModuleCaptureRequestBody*                | OFF             | OPTIONAL: Record request bodies of traced routes, unmasked, up to 16 KiB. |
+|*ApacheModuleCaptureResponseBody*               | OFF             | OPTIONAL: Record response bodies of traced routes, unmasked, up to 16 KiB. |
+|*ApacheModuleCaptureBodyContentTypes*           | application/json | OPTIONAL: Comma-separated content types eligible for body capture, in both directions. |
+|*ApacheModuleServerSpanTarget*                  | automatic       | OPTIONAL: Literal SERVER span name target; `""` forces method-only names. |
+|*ApacheModuleClientSpanTarget*                  | automatic       | OPTIONAL: Literal CLIENT span name target; `""` forces method-only names. |
 |*ApacheModuleOtelMaxQueueSize*                  | 2048            | Accepted; overrides currently not applied (SDK defaults used). |
 |*ApacheModuleOtelScheduledDelayMillis*          | 5000            | Accepted; overrides currently not applied. |
 |*ApacheModuleOtelExportTimeoutMillis*           | 30000           | Accepted; overrides currently not applied. |
@@ -65,7 +75,7 @@ Monitoring individual modules is crucial to the instrumentation of Apache web se
 |*ApacheModuleOtelExporterHeaders*               |                 | OPTIONAL: OTEL Exporter header info or Metadata like API key for OTLP endpoint. a list of key value pairs, and these are expected to be represented in a format matching to the W3C Correlation-Context, except that additional semi-colon delimited metadata is not supported, i.e.: key1=value1,key2=value2. |
 
 See [opentelemetry_module.conf](opentelemetry_module.conf) for the complete example
-and [README-apache.md](README-apache.md) for all 39 Apache directives. The archive
+and [README-apache.md](README-apache.md) for all 42 Apache directives. The archive
 ships the quick reference as `README.md` and the example under `conf/`.
 
 The generic example traces all routes. To restrict it, set
@@ -116,6 +126,26 @@ error log records `proxy egress context` (traceparent/tracestate) and reports
 restored changes when `ApacheModuleTraceAsError ON` is used. This identifies
 changes before proxy serialization; another agent intercepting network/TLS
 writes can still change headers later.
+
+#### Capture request and response bodies
+
+```apache
+ApacheModuleTraceRoutes /api
+ApacheModuleCaptureRequestBody ON
+ApacheModuleCaptureResponseBody ON
+ApacheModuleCaptureBodyContentTypes application/json,application/xml
+```
+
+Records `http.request.body.content` and `http.response.body.content` on the
+SERVER span. Both switches are OFF by default. Only routes allowed by
+`ApacheModuleTraceRoutes` are captured, and only bodies whose own `Content-Type`
+is listed; a configured list replaces the `application/json` default.
+
+Each body is cut at 16 KiB in the same attribute, with no extra marker. Client
+and backend traffic is never changed. Bodies are stored **unmasked**, so
+passwords, tokens and personal data in them reach the trace backend. Compressed
+bodies are skipped unless Apache itself does the compression or decoding. See
+[the quick reference](README-apache.md) for the details.
 
 #### Separate request and response header attributes
 

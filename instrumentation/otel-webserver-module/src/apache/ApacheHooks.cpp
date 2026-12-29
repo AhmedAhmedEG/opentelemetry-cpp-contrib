@@ -61,6 +61,8 @@ const char* ApacheHooks::OTEL_CORRELATION_HEADER_KEY = "singularityheader";
 const char* ApacheHooks::OTEL_INTERACTION_HANDLE_KEY = "otel_interaction_handle_key";
 const char* ApacheHooks::OTEL_REQ_HANDLE_KEY = "otel_req_handle_key";
 const char* OTEL_OUTPUT_FILTER_NAME = "OTEL_EUM_AUTOINJECT";
+const char* OTEL_REQUEST_BODY_FILTER_NAME = "OTEL_REQUEST_BODY";
+const char* OTEL_RESPONSE_BODY_FILTER_NAME = "OTEL_RESPONSE_BODY";
 
 otel::core::WSAgent wsAgent; // global variable for interface between Hooks and Core Logic
 
@@ -74,7 +76,36 @@ const char* const OTEL_BACKEND_HOST_KEY = "otel_backend_host";
 const char* const OTEL_UPSTREAM_URL_KEY = "otel_upstream_url";
 const char* const OTEL_HTTP_CLIENT_KEY = "otel_http_client";
 const char* const OTEL_SERVER_NAME_KEY = "otel_server_span_name";
+const char* const OTEL_BODY_CAPTURE_KEY = "otel_body_capture";
 int (*originalProxyHandler)(request_rec*) = NULL;
+
+// Bodies travel as span attributes, so bound the bytes kept per direction.
+// Traffic itself is never limited or changed.
+const size_t MAX_CAPTURED_BODY_BYTES = 16 * 1024;
+
+struct CapturedBody
+{
+    bool enabled = false;
+    bool checked = false;  // content type/encoding inspected
+    bool eligible = false;
+    bool truncated = false;
+    std::string data;
+
+    bool wantsMore() const { return enabled && !truncated && (!checked || eligible); }
+    void append(const char* bytes, size_t length)
+    {
+        const size_t room = MAX_CAPTURED_BODY_BYTES - data.size();
+        data.append(bytes, std::min(length, room));
+        truncated = length > room;
+    }
+};
+
+struct BodyCapture
+{
+    std::unordered_set<std::string> contentTypes; // lowercase, no parameters
+    CapturedBody request;
+    CapturedBody response;
+};
 
 std::string httpMethod(const char* method)
 {
@@ -365,6 +396,87 @@ void clientRequestAttributes(request_rec* request,
     }
 }
 
+BodyCapture* bodyCapture(request_rec* request)
+{
+    return static_cast<BodyCapture*>(requestPoolValue(request, OTEL_BODY_CAPTURE_KEY));
+}
+
+apr_status_t destroyBodyCapture(void* data)
+{
+    delete static_cast<BodyCapture*>(data);
+    return APR_SUCCESS;
+}
+
+bool filterInstalled(const ap_filter_t* filter, const char* name)
+{
+    for (; filter; filter = filter->next)
+        if (filter->frec && filter->frec->name && !apr_strnatcasecmp(filter->frec->name, name)) return true;
+    return false;
+}
+
+// Compressed bytes are not readable text, whatever their content type says.
+bool bodyIsEligible(const BodyCapture& capture, const char* contentType, const char* encoding)
+{
+    if (!contentType || (encoding && *encoding && apr_strnatcasecmp(encoding, "identity"))) return false;
+    std::string type(contentType);
+    type.erase(std::min(type.find(';'), type.size()));
+    const size_t first = type.find_first_not_of(" \t");
+    if (first == std::string::npos) return false;
+    type = type.substr(first, type.find_last_not_of(" \t") - first + 1);
+    std::transform(type.begin(), type.end(), type.begin(),
+        [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return capture.contentTypes.count(type) != 0;
+}
+
+// OTLP strings must be valid UTF-8: one bad byte can make a collector reject
+// the entire export batch. Replace invalid bytes; drop a character that the
+// size limit cut in half.
+std::string bodyText(const CapturedBody& body)
+{
+    const std::string& in = body.data;
+    std::string out;
+    out.reserve(in.size());
+    for (size_t i = 0; i < in.size();)
+    {
+        const unsigned char lead = in[i];
+        const size_t length = lead < 0x80 ? 1 : lead >= 0xC2 && lead <= 0xDF ? 2 :
+            lead >= 0xE0 && lead <= 0xEF ? 3 : lead >= 0xF0 && lead <= 0xF4 ? 4 : 0;
+        size_t valid = length ? 1 : 0;
+        while (valid && valid < length && i + valid < in.size())
+        {
+            const unsigned char next = in[i + valid];
+            unsigned char low = 0x80, high = 0xBF;
+            if (valid == 1)
+            {
+                if (lead == 0xE0) low = 0xA0;       // overlong
+                else if (lead == 0xED) high = 0x9F; // surrogates
+                else if (lead == 0xF0) low = 0x90;  // overlong
+                else if (lead == 0xF4) high = 0x8F; // above U+10FFFF
+            }
+            if (next < low || next > high) break;
+            ++valid;
+        }
+        if (length && valid == length)
+        {
+            out.append(in, i, length);
+            i += length;
+        }
+        else if (body.truncated && valid && i + valid == in.size()) break;
+        else
+        {
+            out += "\xEF\xBF\xBD";
+            i += valid ? valid : 1;
+        }
+    }
+    return out;
+}
+
+void addBodyAttribute(const CapturedBody& body, const std::string& name,
+    std::unordered_map<std::string, std::string>& attributes)
+{
+    if (!body.data.empty()) attributes[name] = bodyText(body);
+}
+
 void setResponseTraceId(request_rec* request)
 {
     void* stored = NULL;
@@ -416,6 +528,12 @@ void ApacheHooks::registerHooks(apr_pool_t *p)
     // The filter gets added into the chain in otel_hook_interaction_end_insert_filter via ap_hook_insert_filter.
     ap_register_output_filter(OTEL_OUTPUT_FILTER_NAME, ApacheHooks::otel_output_filter, NULL,
         static_cast<ap_filter_type>(AP_FTYPE_PROTOCOL - 1));
+    // Body capture sits on the content side of mod_deflate in both directions,
+    // so it sees decoded requests and not-yet-compressed responses.
+    ap_register_input_filter(OTEL_REQUEST_BODY_FILTER_NAME, ApacheHooks::otel_request_body_filter, NULL,
+        AP_FTYPE_RESOURCE);
+    ap_register_output_filter(OTEL_RESPONSE_BODY_FILTER_NAME, ApacheHooks::otel_response_body_filter, NULL,
+        static_cast<ap_filter_type>(AP_FTYPE_CONTENT_SET - 1));
     ap_hook_insert_filter(ApacheHooks::otel_hook_interaction_end_insert_filter, NULL, NULL, APR_HOOK_REALLY_FIRST - 2);
     ap_hook_insert_error_filter(ApacheHooks::otel_hook_interaction_end_insert_filter, NULL, NULL, APR_HOOK_REALLY_FIRST - 2);
 
@@ -582,6 +700,88 @@ apr_status_t ApacheHooks::otel_output_filter(ap_filter_t* f, apr_bucket_brigade*
     */
 
     // Remove ourselves from the chain and pass everything down
+    ap_remove_output_filter(f);
+    return ap_pass_brigade(f->next, bb);
+}
+
+apr_status_t ApacheHooks::otel_request_body_filter(ap_filter_t* f, apr_bucket_brigade* bb,
+    ap_input_mode_t mode, apr_read_type_e block, apr_off_t readbytes)
+{
+    const apr_status_t status = ap_get_brigade(f->next, bb, mode, block, readbytes);
+    // A speculative read returns the same bytes again on the next real read.
+    if (status != APR_SUCCESS || mode == AP_MODE_SPECULATIVE) return status;
+    BodyCapture* capture = bodyCapture(f->r);
+    if (!capture) return status;
+    CapturedBody& body = capture->request;
+    for (apr_bucket* bucket = APR_BRIGADE_FIRST(bb);
+         bucket != APR_BRIGADE_SENTINEL(bb) && body.wantsMore(); bucket = APR_BUCKET_NEXT(bucket))
+    {
+        if (APR_BUCKET_IS_METADATA(bucket)) continue;
+        if (!body.checked)
+        {
+            // Checked after the first read: mod_deflate clears
+            // Content-Encoding when it starts decoding the request.
+            body.checked = true;
+            body.eligible = bodyIsEligible(*capture,
+                apr_table_get(f->r->headers_in, "Content-Type"),
+                apr_table_get(f->r->headers_in, "Content-Encoding"));
+            if (!body.eligible) break;
+        }
+        const char* data = NULL;
+        apr_size_t length = 0;
+        // The handler reads the same bucket next and reports any error itself.
+        if (apr_bucket_read(bucket, &data, &length, APR_BLOCK_READ) != APR_SUCCESS) break;
+        body.append(data, length);
+    }
+    return status;
+}
+
+apr_status_t ApacheHooks::otel_response_body_filter(ap_filter_t* f, apr_bucket_brigade* bb)
+{
+    if (APR_BRIGADE_EMPTY(bb)) return APR_SUCCESS;
+    BodyCapture* capture = bodyCapture(f->r);
+    if (capture)
+    {
+        CapturedBody& body = capture->response;
+        if (!body.checked)
+        {
+            // Decide before passing anything on, even a lone FLUSH: mod_deflate
+            // sets Content-Encoding on its first call, before any data arrives.
+            body.checked = true;
+            const char* encoding = apr_table_get(f->r->headers_out, "Content-Encoding");
+            body.eligible = bodyIsEligible(*capture, f->r->content_type,
+                encoding ? encoding : f->r->content_encoding);
+        }
+        apr_bucket* bucket = APR_BRIGADE_FIRST(bb);
+        while (bucket != APR_BRIGADE_SENTINEL(bb) && body.wantsMore())
+        {
+            if (APR_BUCKET_IS_METADATA(bucket))
+            {
+                bucket = APR_BUCKET_NEXT(bucket);
+                continue;
+            }
+            const char* data = NULL;
+            apr_size_t length = 0;
+            apr_status_t status = apr_bucket_read(bucket, &data, &length, APR_NONBLOCK_READ);
+            if (APR_STATUS_IS_EAGAIN(status))
+            {
+                // A slow producer (e.g. CGI): send what is ready before
+                // waiting, so that capturing never delays a streamed response.
+                apr_bucket_brigade* rest = apr_brigade_split(bb, bucket);
+                APR_BRIGADE_INSERT_TAIL(bb, apr_bucket_flush_create(f->c->bucket_alloc));
+                const apr_status_t passed = ap_pass_brigade(f->next, bb);
+                apr_brigade_cleanup(bb);
+                APR_BRIGADE_CONCAT(bb, rest);
+                if (passed != APR_SUCCESS) return passed;
+                status = apr_bucket_read(bucket, &data, &length, APR_BLOCK_READ);
+            }
+            // Leave a failing bucket in place for the next filter to report.
+            if (status != APR_SUCCESS) break;
+            body.append(data, length);
+            bucket = APR_BUCKET_NEXT(bucket);
+        }
+        if (body.wantsMore()) return ap_pass_brigade(f->next, bb);
+    }
     ap_remove_output_filter(f);
     return ap_pass_brigade(f->next, bb);
 }
@@ -1369,6 +1569,15 @@ int ApacheHooks::otel_hook_header_parser_begin(request_rec *r)
                 OTEL_RESPONSE_TRACE_KEY, apr_pool_cleanup_null, r->pool);
             setResponseTraceId(r);
         }
+        // Only requests that passed TraceRoutes and started a span get here.
+        if (cfg && (cfg->getCaptureRequestBody() || cfg->getCaptureResponseBody()))
+        {
+            BodyCapture* capture = new BodyCapture;
+            capture->contentTypes = separateHeaderNames(cfg->getCaptureBodyContentTypes());
+            capture->request.enabled = cfg->getCaptureRequestBody();
+            capture->response.enabled = cfg->getCaptureResponseBody();
+            apr_pool_userdata_set(capture, OTEL_BODY_CAPTURE_KEY, destroyBodyCapture, r->pool);
+        }
         // Store the Request Handle on the request object
         OTEL_SDK_HANDLE_REQ reqHandleValue = (OTEL_SDK_HANDLE_REQ)apr_palloc(r->pool, sizeof(OTEL_SDK_HANDLE_REQ));
 
@@ -1455,6 +1664,12 @@ int ApacheHooks::otel_hook_log_transaction_end(request_rec* r)
         {
             responsePayload->header_attributes[attribute.first] = attribute.second;
         }
+    }
+
+    if (const BodyCapture* capture = bodyCapture(r))
+    {
+        addBodyAttribute(capture->request, "http.request.body.content", responsePayload->response_attributes);
+        addBodyAttribute(capture->response, "http.response.body.content", responsePayload->response_attributes);
     }
 
     if (otel_requestHasErrors(r))
@@ -2119,6 +2334,21 @@ void ApacheHooks::otel_hook_interaction_end_insert_filter(request_rec *r)
 {
     // Add our output filter into the chain for this request.
     ap_add_output_filter(OTEL_OUTPUT_FILTER_NAME, NULL, r, r->connection);
+    // Subrequest output (e.g. SSI) already flows through the main request.
+    // This hook runs more than once per request, so add each filter only once.
+    BodyCapture* capture = r->main ? NULL : bodyCapture(r);
+    if (capture && capture->request.wantsMore() &&
+        !filterInstalled(r->input_filters, OTEL_REQUEST_BODY_FILTER_NAME))
+        ap_add_input_filter(OTEL_REQUEST_BODY_FILTER_NAME, NULL, r, r->connection);
+    if (capture && capture->response.enabled && !r->header_only &&
+        !filterInstalled(r->output_filters, OTEL_RESPONSE_BODY_FILTER_NAME))
+    {
+        // A fresh filter chain means an error page or internal redirect has
+        // replaced any earlier response: capture only what is really sent.
+        capture->response = CapturedBody();
+        capture->response.enabled = true;
+        ap_add_output_filter(OTEL_RESPONSE_BODY_FILTER_NAME, NULL, r, r->connection);
+    }
     otel_stopInteraction(r);
 }
 

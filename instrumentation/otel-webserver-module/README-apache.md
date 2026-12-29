@@ -45,6 +45,9 @@ Every directive below has the prefix **`ApacheModule`**. Example:
 | `CaptureRequestHeaders` | `ON` / `OFF`: combined and separated request attributes. |
 | `CaptureResponseHeaders` | `ON` / `OFF`: combined and separated response attributes. |
 | `CaptureQueryParameters` | `ON` / `OFF`: `url.query` (omitted when OFF). |
+| `CaptureRequestBody` | `ON` / `OFF`: request body of traced routes. Default `OFF`. |
+| `CaptureResponseBody` | `ON` / `OFF`: response body of traced routes. Default `OFF`. |
+| `CaptureBodyContentTypes` | Comma-separated content types eligible in both directions. Default `application/json`; a new list replaces it; `""` allows none. |
 | `SeparateRequestHeaders` | Comma-separated names; default empty; `""` clears. |
 | `SeparateResponseHeaders` | Comma-separated names; default empty; `""` clears. |
 | `ServerSpanTarget` | Static SERVER name target; default automatic routing rule; `""` forces method-only. |
@@ -108,6 +111,30 @@ lists default to empty. Only listed headers get separate header attributes.
 Unselected headers remain in custom `http.request.headers` and
 `http.response.headers` JSON strings. Capture OFF suppresses both forms
 without disabling propagation or `x-trace-id`.
+
+Body capture records `http.request.body.content` and
+`http.response.body.content` on the SERVER span, only for routes allowed by
+`TraceRoutes` and only when that body's `Content-Type` is listed. Matching is
+exact and case-insensitive, ignoring parameters such as `; charset=utf-8`:
+`application/json` does not include `application/problem+json`.
+
+```apache
+ApacheModuleTraceRoutes /api
+ApacheModuleCaptureRequestBody ON
+ApacheModuleCaptureResponseBody ON
+ApacheModuleCaptureBodyContentTypes application/json,application/xml
+```
+
+Only the first 16 KiB of each body is kept; a longer body is cut there, so its
+captured JSON is incomplete. Traffic is never altered or limited. Bodies are stored **unmasked**, so
+passwords, tokens and personal data in them reach the trace backend. Bodies
+Apache never reads, empty bodies and HEAD responses add no attribute. Invalid
+UTF-8 bytes are replaced. Compressed bodies are skipped, except when Apache does
+the compression itself (`SetOutputFilter DEFLATE`) or decodes the request
+(`SetInputFilter DEFLATE`). When a proxied backend compresses its responses, use
+`RequestHeader unset Accept-Encoding` or `SetOutputFilter INFLATE;DEFLATE` to
+make them readable. Large bodies at high request rates can push an export batch
+over the collector's gRPC message limit (4 MiB by default), losing that batch.
 
 HTTP span semantics follow the [OpenTelemetry HTTP conventions](https://opentelemetry.io/docs/specs/semconv/http/http-spans/).
 Apache's incoming span is SERVER. HTTP names are `METHOD configured-target`.

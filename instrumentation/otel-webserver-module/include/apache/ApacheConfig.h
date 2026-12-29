@@ -133,6 +133,9 @@ public:
     int getCaptureRequestHeaders() { return captureRequestHeaders; }
     int getCaptureResponseHeaders() { return captureResponseHeaders; }
     int getCaptureQueryParameters() { return captureQueryParameters; }
+    int getCaptureRequestBody() { return captureRequestBody; }
+    int getCaptureResponseBody() { return captureResponseBody; }
+    const char* getCaptureBodyContentTypes() { return captureBodyContentTypes; }
     const char* getTraceRoutes() { return traceRoutes; }
     const char* getSeparateRequestHeaders() { return separateRequestHeaders; }
     const char* getSeparateResponseHeaders() { return separateResponseHeaders; }
@@ -251,6 +254,12 @@ private:
     int captureResponseHeaders_initialized;
     int captureQueryParameters;
     int captureQueryParameters_initialized;
+    int captureRequestBody;
+    int captureRequestBody_initialized;
+    int captureResponseBody;
+    int captureResponseBody_initialized;
+    const char* captureBodyContentTypes; // comma-separated media types
+    int captureBodyContentTypes_initialized;
     const char* traceRoutes;
     int traceRoutes_initialized;
     const char* separateRequestHeaders;
@@ -317,6 +326,9 @@ public:
     static const char* otel_set_captureRequestHeaders(cmd_parms *cmd, void *conf, const char *arg);
     static const char* otel_set_captureResponseHeaders(cmd_parms *cmd, void *conf, const char *arg);
     static const char* otel_set_captureQueryParameters(cmd_parms *cmd, void *conf, const char *arg);
+    static const char* otel_set_captureRequestBody(cmd_parms *cmd, void *conf, const char *arg);
+    static const char* otel_set_captureResponseBody(cmd_parms *cmd, void *conf, const char *arg);
+    static const char* otel_set_captureBodyContentTypes(cmd_parms *cmd, void *conf, const char *arg);
     static const char* otel_set_traceRoutes(cmd_parms *cmd, void *conf, const char *arg);
     static const char* otel_set_separateRequestHeaders(cmd_parms *cmd, void *conf, const char *arg);
     static const char* otel_set_separateResponseHeaders(cmd_parms *cmd, void *conf, const char *arg);
